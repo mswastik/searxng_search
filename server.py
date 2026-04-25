@@ -46,7 +46,8 @@ from dataclasses import dataclass, field
 
 import requests
 import numpy as np
-from bs4 import BeautifulSoup
+from scrapling.parser import Selector
+from scrapling import Fetcher
 
 from mcp.server.fastmcp import FastMCP
 
@@ -75,7 +76,7 @@ class SearchConfig:
         )
     )
     num_search_results: int = 15
-    enable_multi_query: bool = True  # On by default — LLM can also iterate manually
+    enable_multi_query: bool = False  # Off by default — LLM can also iterate manually
 
     # Content extraction settings
     extraction_mode: str = "smart"  # "snippets_only", "smart", "full"
@@ -136,7 +137,7 @@ _config = SearchConfig()
 
 mcp = FastMCP(
     "searxng-search",
-    dependencies=["requests", "beautifulsoup4", "numpy"],
+    dependencies=["requests", "scrapling", "numpy", "curl_cffi", "playwright", "browserforge"],
 )
 
 
@@ -150,7 +151,7 @@ async def search_web(
     query: str,
     max_results: int = 15,
     top_k: int = 10,
-    enable_multi_query: bool = True,
+    enable_multi_query: bool = False,
     enable_reranking: bool = True,
 ) -> dict[str, Any]:
     """
@@ -621,45 +622,45 @@ class SearXNGSearchTool:
         """Extract main content from a webpage with query-focused filtering."""
         try:
             response = await self._run_sync_request(
-                lambda: requests.get(
+                lambda: Fetcher.get(
                     url,
                     timeout=30,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-                    },
+                    max_redirects=10,
+                    retries=3,
                 )
             )
 
-            if response.status_code != 200:
+            if response.status != 200:
                 return ""
 
-            soup = BeautifulSoup(response.text, "html.parser")
+            page = Selector(response.text)
 
             # Remove unwanted elements
-            for tag in soup([
+            for tag_name in [
                 "script", "style", "nav", "footer", "aside",
                 "noscript", "iframe", "svg", "form", "button",
                 "input", "select", "textarea",
-            ]):
-                tag.extract()
+            ]:
+                for element in page.find_all(tag_name):
+                    element.drop()
 
-            for element in soup.find_all(attrs={"class": ["advertisement", "ad", "ads", "sidebar"]}):
-                element.extract()
-            for element in soup.find_all(attrs={"id": ["sidebar", "nav", "footer"]}):
-                element.extract()
+            for element in page.find_all(attrs={"class": ["advertisement", "ad", "ads", "sidebar"]}):
+                element.drop()
+            for element in page.find_all(attrs={"id": ["sidebar", "nav", "footer"]}):
+                element.drop()
 
             if self.config.extraction_mode == "snippets_only":
                 return ""
 
             # Extract paragraphs
             paragraphs = []
-            for p in soup.find_all("p"):
-                text = p.get_text(separator=" ", strip=True)
+            for p in page.find_all("p"):
+                text = p.get_all_text(separator=" ", strip=True)
                 if text and len(text.split()) > 10:
                     paragraphs.append(text)
 
             if not paragraphs:
-                text = soup.get_text(separator=" ", strip=True)
+                text = page.get_all_text(separator=" ", strip=True)
                 text = re.sub(r"\s+", " ", text).strip()
                 return text[: self.config.max_content_length]
 
