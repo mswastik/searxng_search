@@ -1,119 +1,103 @@
 """
-SearXNG MCP Server - Standalone search server using SearXNG.
+Multi-Source Search MCP Server
+================================
+Replaces SearXNG with direct API calls to three reliable sources that work
+reliably for personal use without CAPTCHAs, suspensions, or proxies:
 
-This MCP server provides web search capabilities using SearXNG,
-a privacy-respecting metasearch engine. It can be used independently
-in any UI that supports MCP servers.
+  1. DuckDuckGo  — free, no API key, uses duckduckgo-search library
+  2. Brave       — free tier 2,000 req/month, needs BRAVE_API_KEY env var
+                   get key at: https://brave.com/search/api/
+  3. Tavily      — free tier 1,000 req/month, needs TAVILY_API_KEY env var
+                   get key at: https://app.tavily.com/
 
-Features:
-- Multi-query generation for better coverage
-- Adaptive query generation based on initial results
-- Content extraction from web pages
-- Semantic search with embeddings and reranking
-- Real-time progress updates
+All configured sources run concurrently for every query. Results are
+deduplicated by URL then passed through the same semantic embedding +
+reranking pipeline as before. The server works with just DuckDuckGo alone
+if no API keys are set — add keys for more coverage and better quality.
 
-Full Pipeline (default):
-  1. Generate multiple search queries (optional, multi-query mode)
-  2. Fetch results from SearXNG
-  3. Generate adaptive follow-up queries based on initial results
-  4. Extract and chunk content from pages
-  5. Compute embeddings for query + chunks -> filter by cosine similarity
-  6. Rerank filtered chunks via LLM reranker
-  7. Return top-K chunks with source citations
+Environment variables:
+  BRAVE_API_KEY         Brave Search API key (optional but recommended)
+  TAVILY_API_KEY        Tavily API key (optional but recommended)
+  EMBEDDINGS_API_URL    local embedding server (default: http://localhost:8080/v1/embeddings)
+  RERANK_API_URL        local reranker server  (default: http://localhost:8080/v1/rerank)
+  EMBEDDING_MODEL       embedding model name   (default: qwen3-embedding)
+  RERANK_MODEL          reranker model name    (default: qwen3-reranker)
+  LLM_BASE_URL          base URL for optional query-expansion LLM
+  LLM_API_KEY           API key for query-expansion LLM
+  QUERY_MODEL           model name for query expansion
+  MAX_PAGES_TO_EXTRACT  max pages to fetch full content from (default: 20)
 
-Usage:
-    # Using uvx (recommended)
-    uvx mcp-server-searxng
+Install:
+  pip install duckduckgo-search httpx scrapling numpy browserforge mcp
 
-    # Or run directly
-    python server.py
-
-    # With custom configuration
-    SEARXNG_URL="http://your-searxng-instance.com/search" \
-    EMBEDDINGS_API_URL="http://localhost:8080/v1/embeddings" \
-    RERANK_API_URL="http://localhost:8080/v1/rerank" \
-    python server.py
+Run:
+  python server.py
 """
 
 import asyncio
-import json
 import logging
 import os
 import re
-import warnings
-from typing import Any, List, Optional, Tuple
+import random
+from typing import Any, List, Optional, Tuple, Union
 from dataclasses import dataclass, field
 
-import requests
+import httpx
 import numpy as np
+from ddgs import DDGS
 from scrapling.parser import Selector
 from scrapling import Fetcher
+from browserforge.headers import HeaderGenerator
 
 from mcp.server.fastmcp import FastMCP
 
-logger = logging.getLogger("searxng-mcp")
+logger = logging.getLogger("search-mcp")
 logger.setLevel(logging.INFO)
-# Ensure logs go to stdout even if no handler is configured by the framework
 if not logger.handlers:
-    _handler = logging.StreamHandler()
-    _handler.setFormatter(logging.Formatter("[SEARXNG-MCP] %(levelname)s: %(message)s"))
-    logger.addHandler(_handler)
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("[SEARCH-MCP] %(levelname)s: %(message)s"))
+    logger.addHandler(_h)
 
 
 # ============================================================================
 # Configuration
 # ============================================================================
 
-
 @dataclass
 class SearchConfig:
-    """Configuration for SearXNG search with full pipeline support."""
-
-    # SearXNG settings
-    searxng_url: str = field(
-        default_factory=lambda: os.environ.get(
-            "SEARXNG_URL", "http://localhost:8888/search"
-        )
+    # Source API keys
+    brave_api_key: Optional[str] = field(
+        default_factory=lambda: os.environ.get("BRAVE_API_KEY")
     )
-    num_search_results: int = 15
-    enable_multi_query: bool = False  # Off by default — LLM can also iterate manually
+    tavily_api_key: Optional[str] = field(
+        default_factory=lambda: os.environ.get("TAVILY_API_KEY")
+    )
 
-    # Content extraction settings
-    extraction_mode: str = "smart"  # "snippets_only", "smart", "full"
+    # Result limits
+    num_results_per_source: int = 10
+    max_pages_to_extract: int = int(os.environ.get("MAX_PAGES_TO_EXTRACT", "20"))
+
+    # Content extraction
     max_content_length: int = 3000
     max_paragraphs_per_page: int = 5
 
-    # Chunking settings
-    chunk_size: int = 1200
+    # Chunking
+    chunk_size: int = 1200  # words per chunk
 
-    # Semantic filtering settings
+    # Semantic filtering
     similarity_threshold: float = 0.4
 
-    # LLM configuration for query generation
-    llm_base_url: Optional[str] = field(
-        default_factory=lambda: os.environ.get("LLM_BASE_URL", None)
-    )
-    llm_model: Optional[str] = field(
-        default_factory=lambda: os.environ.get("LLM_MODEL", None)
-    )
-    llm_api_key: Optional[str] = field(
-        default_factory=lambda: os.environ.get("LLM_API_KEY", None)
-    )
-    query_model: Optional[str] = field(
-        default_factory=lambda: os.environ.get("QUERY_MODEL", None)
-    )
-
-    # Embedding settings
+    # Embedding
     embeddings_api: Optional[str] = field(
         default_factory=lambda: os.environ.get("EMBEDDINGS_API_URL", "http://localhost:8080/v1/embeddings")
     )
     embedding_model: str = field(
         default_factory=lambda: os.environ.get("EMBEDDING_MODEL", "qwen3-embedding")
     )
-    embedding_max_retries: int = 3
-    embedding_timeout: int = 120
+    embedding_max_retries: int = 6
+    embedding_timeout: int = 180
 
-    # Reranking settings
+    # Reranking
     rerank_api: Optional[str] = field(
         default_factory=lambda: os.environ.get("RERANK_API_URL", "http://localhost:8080/v1/rerank")
     )
@@ -123,21 +107,66 @@ class SearchConfig:
     rerank_max_retries: int = 3
     rerank_timeout: int = 130
 
-    # General
+    # Query expansion LLM (all optional)
+    llm_base_url: Optional[str] = field(
+        default_factory=lambda: os.environ.get("LLM_BASE_URL")
+    )
+    llm_api_key: Optional[str] = field(
+        default_factory=lambda: os.environ.get("LLM_API_KEY")
+    )
+    query_model: Optional[str] = field(
+        default_factory=lambda: os.environ.get("QUERY_MODEL")
+    )
+
+    # Serialize llama.cpp embedding/rerank calls (set to 1 for single-GPU)
+    llama_cpp_max_concurrent: int = 1
     max_retries: int = 3
 
 
-# Global config instance
 _config = SearchConfig()
+_header_gen = HeaderGenerator()
+_httpx_client: Optional[httpx.AsyncClient] = None
+_client_lock = asyncio.Lock()
+
+# Limit concurrent page extractions to avoid overwhelming target sites
+EXTRACTION_SEMAPHORE = asyncio.Semaphore(10)
+
+
+async def get_httpx_client() -> httpx.AsyncClient:
+    global _httpx_client
+    if _httpx_client is None or _httpx_client.is_closed:
+        async with _client_lock:
+            if _httpx_client is None or _httpx_client.is_closed:
+                _httpx_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(60.0, connect=15.0),
+                    limits=httpx.Limits(max_connections=50, max_keepalive_connections=10),
+                    follow_redirects=True,
+                )
+    return _httpx_client
+
+
+def _random_headers() -> dict:
+    try:
+        return _header_gen.generate()
+    except Exception:
+        return {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
 
 
 # ============================================================================
-# MCP Server Setup
+# MCP Server
 # ============================================================================
 
 mcp = FastMCP(
-    "searxng-search",
-    dependencies=["requests", "scrapling", "numpy", "curl_cffi", "playwright", "browserforge"],
+    "multi-search",
+    dependencies=["duckduckgo-search", "httpx", "scrapling", "numpy", "browserforge"],
 )
 
 
@@ -145,105 +174,116 @@ mcp = FastMCP(
 # MCP Tools
 # ============================================================================
 
+@mcp.tool()
+async def search_and_synthesize(
+    query: str,
+    top_k: int = 8,
+    enable_reranking: bool = True,
+) -> str:
+    """
+    PRIMARY TOOL — full search pipeline in a single tool call.
+
+    Queries DuckDuckGo, Brave, and Tavily concurrently (whichever are
+    configured), deduplicates results, extracts full page content, filters
+    by semantic similarity, and reranks. Returns compact numbered citations
+    ready to use directly in your answer.
+
+    Args:
+        query: Natural language search query
+        top_k: Number of top chunks to return (default 8, max 15)
+        enable_reranking: Use LLM reranker for final ordering (default True)
+
+    Returns:
+        Numbered chunks [1]..[N] followed by a SOURCES list.
+    """
+    top_k = min(top_k, 15)
+    logger.info("search_and_synthesize: '%s' top_k=%d rerank=%s", query, top_k, enable_reranking)
+    try:
+        tool = SearchTool(_make_config())
+        result = await tool.search(query, top_k=top_k, enable_reranking=enable_reranking)
+        return result.get("compact_output", "No results found.")
+    except Exception as e:
+        logger.exception("search_and_synthesize failed")
+        return f"Search error: {e}"
+
 
 @mcp.tool()
 async def search_web(
-    query: str,
-    max_results: int = 15,
+    query: Union[str, List[str]],
+    max_results: int = 10,
     top_k: int = 10,
-    enable_multi_query: bool = False,
     enable_reranking: bool = True,
 ) -> dict[str, Any]:
     """
-    Search the web using SearXNG with the full semantic pipeline.
+    Full semantic search pipeline with structured output.
 
-    Pipeline:
-      1. Generate multiple/adaptive queries (if enabled)
-      2. Fetch results from SearXNG
-      3. Extract and chunk page content
-      4. Embed query + chunks -> filter by cosine similarity
-      5. Rerank filtered chunks (if enabled)
-      6. Return top-K chunks with source citations
-
-    Use this when you need high-quality, contextually relevant results
-    with minimal token waste.
+    Prefer search_and_synthesize for single queries.
+    Use this when passing a list of queries to run concurrently,
+    or when you need the raw sources list as structured data.
 
     Args:
-        query: The search query string
-        max_results: Maximum initial results per query (default: 15)
-        top_k: Final number of top chunks to return (default: 10)
-        enable_multi_query: Generate additional queries for better coverage
-        enable_reranking: Use LLM reranker for final ordering
+        query: Single query string, or a list of queries run concurrently
+        max_results: Results to request per source per query (default 10)
+        top_k: Final top chunks to return (default 10)
+        enable_reranking: Use LLM reranker (default True)
 
     Returns:
-        Dictionary with:
-        - sources: List of source metadata (title, URL, snippet)
-        - content: Formatted search results with citations
-        - source_indices: Maps each chunk back to its source
+        {success, sources, content, source_indices}
     """
-    logger.info("search_web called: query='%s', max_results=%d, top_k=%d, multi_query=%s, rerank=%s",
-                query, max_results, top_k, enable_multi_query, enable_reranking)
+    logger.info("search_web: '%s' top_k=%d", query, top_k)
     try:
-        config = SearchConfig(
-            searxng_url=_config.searxng_url,
-            num_search_results=max_results,
-            enable_multi_query=enable_multi_query,
-            embeddings_api=_config.embeddings_api,
-            rerank_api=_config.rerank_api,
-            llm_base_url=_config.llm_base_url,
-            query_model=_config.query_model,
-        )
-
-        logger.info("Config: searxng_url=%s, embeddings_api=%s, rerank_api=%s, llm=%s",
-                     config.searxng_url, config.embeddings_api, config.rerank_api, config.llm_base_url)
-
-        tool = SearXNGSearchTool(config)
-        result = await tool.search(query, max_results=max_results, top_k=top_k, enable_reranking=enable_reranking)
-
-        logger.info("search_web completed: %d sources, content length=%d",
-                     len(result.get("sources", [])), len(result.get("content", "")))
-
+        tool = SearchTool(_make_config(num_results=max_results))
+        result = await tool.search(query, top_k=top_k, enable_reranking=enable_reranking)
         return {
             "success": True,
-            "sources": result.get("sources", []),
+            "sources": [
+                {"id": s["id"], "title": s["title"], "url": s["url"], "snippet": s["snippet"]}
+                for s in result.get("sources", [])
+            ],
             "content": result.get("content", ""),
             "source_indices": result.get("source_indices", []),
         }
-
     except Exception as e:
-        logger.exception("search_web failed with exception")
+        logger.exception("search_web failed")
         return {
-            "success": False,
-            "error": str(e),
-            "sources": [],
-            "content": f"Search failed: {str(e)}",
-            "source_indices": [],
+            "success": False, "error": str(e),
+            "sources": [], "content": f"Search failed: {e}", "source_indices": [],
         }
 
 
 @mcp.tool()
-async def search_web_simple(query: str, num_results: int = 10) -> dict[str, Any]:
+async def search_web_simple(query: Union[str, List[str]], num_results: int = 10) -> dict[str, Any]:
     """
-    Simple web search - returns basic SearXNG results without content extraction.
+    Lightweight search — titles, URLs, and snippets only. No content extraction.
 
-    Use this for quick searches when you just need titles, URLs, and snippets.
-    Much faster and uses far fewer tokens than the full pipeline.
+    Use for quick fact checks or when you just need URLs. Much faster than
+    search_and_synthesize since it skips page fetching and embedding.
 
     Args:
-        query: The search query string
-        num_results: Number of results to return (default: 10)
-
-    Returns:
-        Dictionary with:
-        - results: List of search results (title, URL, snippet)
-        - query: The search query used
+        query: Search query or list of queries (run concurrently)
+        num_results: Total results to return (default 10)
     """
-    logger.info("search_web_simple called: query='%s', num_results=%d", query, num_results)
+    logger.info("search_web_simple: '%s'", query)
     try:
-        results = await _fetch_searxng_results_simple(query, num_results)
-        logger.info("search_web_simple completed: %d results", len(results))
-        return {"success": True, "results": results, "query": query}
+        queries = [query] if isinstance(query, str) else query
+        tool = SearchTool(_make_config())
 
+        results_sets = await asyncio.gather(
+            *[tool.fetch_all_sources(q) for q in queries],
+            return_exceptions=True,
+        )
+
+        all_results: list[dict] = []
+        seen_urls: set[str] = set()
+        for res in results_sets:
+            if isinstance(res, Exception):
+                continue
+            for title, url, snippet in res:
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    all_results.append({"title": title, "url": url, "snippet": snippet})
+
+        return {"success": True, "results": all_results[:num_results], "query": query}
     except Exception as e:
         logger.exception("search_web_simple failed")
         return {"success": False, "error": str(e), "results": [], "query": query}
@@ -251,786 +291,536 @@ async def search_web_simple(query: str, num_results: int = 10) -> dict[str, Any]
 
 @mcp.tool()
 async def get_search_configuration() -> dict[str, Any]:
-    """
-    Get the current SearXNG server configuration.
-
-    Returns:
-        Dictionary with current configuration settings
-    """
+    """Return current configuration and which sources are active."""
     return {
-        "searxng_url": _config.searxng_url,
-        "num_search_results": _config.num_search_results,
+        "sources": {
+            "duckduckgo": "always active (no key needed)",
+            "brave": "active" if _config.brave_api_key else "inactive — set BRAVE_API_KEY",
+            "tavily": "active" if _config.tavily_api_key else "inactive — set TAVILY_API_KEY",
+        },
+        "num_results_per_source": _config.num_results_per_source,
+        "max_pages_to_extract": _config.max_pages_to_extract,
         "chunk_size": _config.chunk_size,
         "similarity_threshold": _config.similarity_threshold,
-        "max_retries": _config.max_retries,
-        "enable_multi_query": _config.enable_multi_query,
         "embeddings_api": _config.embeddings_api,
         "rerank_api": _config.rerank_api,
-        "llm_configured": _config.llm_base_url is not None,
-        "embeddings_configured": _config.embeddings_api is not None,
-        "rerank_configured": _config.rerank_api is not None,
+        "embeddings_configured": bool(_config.embeddings_api),
+        "rerank_configured": bool(_config.rerank_api),
+        "query_expansion_configured": bool(_config.llm_base_url and _config.query_model),
     }
 
 
 # ============================================================================
-# SearXNG Search Tool Class (Full Pipeline)
+# Config factory
 # ============================================================================
 
+def _make_config(num_results: int = 10) -> SearchConfig:
+    return SearchConfig(
+        brave_api_key=_config.brave_api_key,
+        tavily_api_key=_config.tavily_api_key,
+        num_results_per_source=num_results,
+        max_pages_to_extract=_config.max_pages_to_extract,
+        embeddings_api=_config.embeddings_api,
+        rerank_api=_config.rerank_api,
+        llm_base_url=_config.llm_base_url,
+        llm_api_key=_config.llm_api_key,
+        query_model=_config.query_model,
+    )
 
-class SearXNGSearchTool:
+
+# ============================================================================
+# Search Sources
+# ============================================================================
+
+async def _fetch_duckduckgo(query: str, num_results: int) -> list[Tuple[str, str, str]]:
     """
-    SearXNG-based web search tool with semantic reranking.
-
-    Full pipeline:
-      1. Multi-query generation (optional)
-      2. Fetch SearXNG results
-      3. Adaptive follow-up queries based on initial results
-      4. Extract and chunk content
-      5. Embed query + chunks -> filter by cosine similarity
-      6. Rerank filtered chunks
-      7. Return top-K with source citations
+    DuckDuckGo via the duckduckgo-search library.
+    Free, no key required, works reliably for personal use.
     """
+    try:
+        results = []
+        with DDGS() as ddgs:
+            for r in ddgs.text(query, max_results=num_results):
+                url = r.get("href", "")
+                if url:
+                    results.append((r.get("title", ""), url, r.get("body", "")))
+        logger.info("DDG: %d results for '%s'", len(results), query[:50])
+        return results
+    except Exception as e:
+        logger.warning("DDG failed for '%s': %s", query[:50], e)
+        return []
 
+
+async def _fetch_brave(query: str, num_results: int, api_key: str) -> list[Tuple[str, str, str]]:
+    """
+    Brave Search API.
+    Free tier: 2,000 queries/month. Sign up at https://brave.com/search/api/
+    Independent index — not Google or Bing — so it adds genuinely different results.
+    """
+    try:
+        client = await get_httpx_client()
+        r = await client.get(
+            "https://api.search.brave.com/res/v1/web/search",
+            headers={
+                "Accept": "application/json",
+                "Accept-Encoding": "gzip",
+                "X-Subscription-Token": api_key,
+            },
+            params={"q": query, "count": num_results, "search_lang": "en"},
+            timeout=15,
+        )
+        if r.status_code != 200:
+            logger.warning("Brave returned %d for '%s'", r.status_code, query[:50])
+            return []
+        results = []
+        for item in r.json().get("web", {}).get("results", []):
+            url = item.get("url", "")
+            if url:
+                results.append((item.get("title", ""), url, item.get("description", "")))
+        logger.info("Brave: %d results for '%s'", len(results), query[:50])
+        return results
+    except Exception as e:
+        logger.warning("Brave failed for '%s': %s", query[:50], e)
+        return []
+
+
+async def _fetch_tavily(query: str, num_results: int, api_key: str) -> list[Tuple[str, str, str]]:
+    """
+    Tavily Search API.
+    Free tier: 1,000 queries/month. Sign up at https://app.tavily.com/
+    Built specifically for LLM/AI use — returns pre-filtered, clean results.
+    """
+    try:
+        client = await get_httpx_client()
+        r = await client.post(
+            "https://api.tavily.com/search",
+            headers={"Content-Type": "application/json"},
+            json={
+                "api_key": api_key,
+                "query": query,
+                "max_results": num_results,
+                "search_depth": "basic",      # "advanced" for harder queries but costs more quota
+                "include_answer": False,
+                "include_raw_content": False,
+            },
+            timeout=20,
+        )
+        if r.status_code != 200:
+            logger.warning("Tavily returned %d for '%s'", r.status_code, query[:50])
+            return []
+        results = []
+        for item in r.json().get("results", []):
+            url = item.get("url", "")
+            if url:
+                results.append((item.get("title", ""), url, item.get("content", "")))
+        logger.info("Tavily: %d results for '%s'", len(results), query[:50])
+        return results
+    except Exception as e:
+        logger.warning("Tavily failed for '%s': %s", query[:50], e)
+        return []
+
+
+# ============================================================================
+# Core Search Class
+# ============================================================================
+
+class SearchTool:
     def __init__(self, config: SearchConfig):
         self.config = config
-        self._model_lock = asyncio.Lock()
+        concurrency = min(max(config.llama_cpp_max_concurrent, 1), 100)
+        self._llama_lock = asyncio.Semaphore(concurrency)
+
+    # ------------------------------------------------------------------
+    # Multi-source fetch
+    # ------------------------------------------------------------------
+
+    async def fetch_all_sources(self, query: str) -> list[Tuple[str, str, str]]:
+        """
+        Fetch from all configured sources concurrently, deduplicate by URL.
+        DuckDuckGo always runs. Brave and Tavily run if their key is set.
+        A source failure never breaks the others — each is isolated.
+        """
+        tasks = [_fetch_duckduckgo(query, self.config.num_results_per_source)]
+        if self.config.brave_api_key:
+            tasks.append(_fetch_brave(query, self.config.num_results_per_source, self.config.brave_api_key))
+        if self.config.tavily_api_key:
+            tasks.append(_fetch_tavily(query, self.config.num_results_per_source, self.config.tavily_api_key))
+
+        source_batches = await asyncio.gather(*tasks, return_exceptions=True)
+
+        seen: set[str] = set()
+        merged: list[Tuple[str, str, str]] = []
+        for batch in source_batches:
+            if isinstance(batch, Exception):
+                logger.warning("Source raised exception: %s", batch)
+                continue
+            for title, url, snippet in batch:
+                if url and url not in seen:
+                    seen.add(url)
+                    merged.append((title, url, snippet))
+
+        logger.info("fetch_all_sources: %d unique results for '%s'", len(merged), query[:50])
+        return merged
 
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
 
-    async def _run_sync_request(self, func):
-        """Helper to run sync requests asynchronously."""
-        loop = asyncio.get_event_loop()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", DeprecationWarning)
-            return await loop.run_in_executor(None, func)
+    async def _run_sync(self, func):
+        return await asyncio.get_event_loop().run_in_executor(None, func)
 
     def _chunk_text(self, text: str) -> list[str]:
-        """Split text into chunks of ~chunk_size words."""
         words = text.split()
         if not words:
             return []
         return [
-            " ".join(words[i : i + self.config.chunk_size])
+            " ".join(words[i: i + self.config.chunk_size])
             for i in range(0, len(words), self.config.chunk_size)
         ]
 
-    def _cosine_similarity(self, a: np.ndarray, b: np.ndarray) -> float:
-        """Calculate cosine similarity between two vectors."""
-        norm_a = np.linalg.norm(a)
-        norm_b = np.linalg.norm(b)
-        if norm_a == 0 or norm_b == 0:
+    @staticmethod
+    def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+        na, nb = np.linalg.norm(a), np.linalg.norm(b)
+        if na == 0 or nb == 0:
             return 0.0
-        return float(np.dot(a, b) / (norm_a * norm_b))
+        return float(np.dot(a, b) / (na * nb))
 
     # ------------------------------------------------------------------
     # Embedding
     # ------------------------------------------------------------------
 
-    async def _get_embedding_async(self, text: str) -> np.ndarray:
-        """Get embedding vector for text with retry logic."""
+    async def _get_embedding(self, text: str) -> np.ndarray:
         if not self.config.embeddings_api:
-            # Fallback: return a zero vector (shouldn't happen if pipeline is used)
-            logger.warning("embeddings_api not configured, skipping embedding.")
             return np.zeros(768, dtype=np.float32)
-
-        for attempt in range(self.config.embedding_max_retries):
-            try:
-                payload = {"input": text, "model": self.config.embedding_model}
-
-                def _do_request():
-                    return requests.post(
+        client = await get_httpx_client()
+        async with self._llama_lock:
+            for attempt in range(self.config.embedding_max_retries):
+                try:
+                    r = await client.post(
                         self.config.embeddings_api,
-                        json=payload,
+                        json={"input": text, "model": self.config.embedding_model},
                         timeout=self.config.embedding_timeout,
                     )
-
-                logger.debug("  POST %s (attempt %d/%d)", self.config.embeddings_api, attempt + 1, self.config.embedding_max_retries)
-                response = await self._run_sync_request(_do_request)
-
-                if response.status_code == 200:
-                    emb_data = response.json()["data"][0]["embedding"]
-                    logger.debug("  Embedding received, dim=%d", len(emb_data))
-                    return np.array(emb_data, dtype=np.float32)
-
-                if attempt < self.config.embedding_max_retries - 1:
-                    await asyncio.sleep(2 ** attempt)
-            except Exception:
-                logger.warning("Embedding request error (attempt %d/%d)", attempt + 1, self.config.embedding_max_retries)
-                if attempt < self.config.embedding_max_retries - 1:
-                    await asyncio.sleep(2 ** attempt)
-                else:
-                    raise
-
-        raise Exception(
-            f"Embedding failed after {self.config.embedding_max_retries} attempts"
-        )
+                    if r.status_code == 200:
+                        return np.array(r.json()["data"][0]["embedding"], dtype=np.float32)
+                    logger.warning("Embedding API %d (attempt %d)", r.status_code, attempt + 1)
+                    if attempt < self.config.embedding_max_retries - 1:
+                        await asyncio.sleep(2 ** attempt)
+                except Exception as e:
+                    logger.warning("Embedding error (attempt %d): %s", attempt + 1, e)
+                    if attempt < self.config.embedding_max_retries - 1:
+                        await asyncio.sleep(2 ** attempt)
+                    else:
+                        raise
+        raise Exception(f"Embedding failed after {self.config.embedding_max_retries} attempts")
 
     # ------------------------------------------------------------------
     # Reranking
     # ------------------------------------------------------------------
 
-    async def _rerank_async_with_indices(
-        self, query: str, chunks: list[str]
-    ) -> list[int]:
-        """Rerank chunks via LLM reranker and return indices in new order."""
+    async def _rerank(self, query: str, chunks: list[str]) -> list[int]:
         if not self.config.rerank_api:
-            logger.warning("rerank_api not configured, skipping reranking.")
             return list(range(len(chunks)))
-
-        logger.info("  POST %s (model=%s, docs=%d)", self.config.rerank_api, self.config.rerank_model, len(chunks))
-        async with self._model_lock:
+        client = await get_httpx_client()
+        async with self._llama_lock:
             for attempt in range(self.config.rerank_max_retries):
                 try:
-                    payload = {
-                        "model": self.config.rerank_model,
-                        "query": query,
-                        "documents": chunks,
-                    }
-
-                    def _do_rerank():
-                        return requests.post(
-                            self.config.rerank_api,
-                            json=payload,
-                            timeout=self.config.rerank_timeout,
-                        )
-
-                    response = await self._run_sync_request(_do_rerank)
-
-                    if response.status_code == 200:
-                        logger.info("  Reranker response received")
-                        result = response.json()
+                    r = await client.post(
+                        self.config.rerank_api,
+                        json={"model": self.config.rerank_model, "query": query, "documents": chunks},
+                        timeout=self.config.rerank_timeout,
+                    )
+                    if r.status_code == 200:
+                        result = r.json()
                         if "results" in result:
-                            sorted_results = sorted(
-                                result["results"],
-                                key=lambda x: x.get("relevance_score", 0),
-                                reverse=True,
-                            )
-                            return [r["index"] for r in sorted_results]
-                        elif "scores" in result:
+                            return [x["index"] for x in sorted(result["results"], key=lambda x: x.get("relevance_score", 0), reverse=True)]
+                        if "scores" in result:
                             return list(np.argsort(result["scores"])[::-1])
-                        elif "data" in result:
-                            sorted_data = sorted(
-                                result["data"],
-                                key=lambda x: x.get("score", 0),
-                                reverse=True,
-                            )
-                            return [d["index"] for d in sorted_data]
-
+                        if "data" in result:
+                            return [x["index"] for x in sorted(result["data"], key=lambda x: x.get("score", 0), reverse=True)]
                     if attempt < self.config.rerank_max_retries - 1:
                         await asyncio.sleep(2 ** attempt)
-                except Exception:
-                    logger.warning("Reranker request error (attempt %d/%d)", attempt + 1, self.config.rerank_max_retries)
+                except Exception as e:
+                    logger.warning("Rerank error (attempt %d): %s", attempt + 1, e)
                     if attempt < self.config.rerank_max_retries - 1:
                         await asyncio.sleep(2)
                     else:
-                        logger.warning("Reranking failed after all retries, returning original order")
                         return list(range(len(chunks)))
-
-            return list(range(len(chunks)))
+        return list(range(len(chunks)))
 
     # ------------------------------------------------------------------
-    # Query generation
+    # Query expansion (optional, only when LLM is configured)
     # ------------------------------------------------------------------
 
-    async def _generate_search_queries(self, original_query: str) -> list[str]:
-        """Generate alternative search queries using LLM."""
+    async def _generate_queries(self, original_query: str) -> list[str]:
         if not self.config.llm_base_url or not self.config.query_model:
-            return self._generate_simple_query_variations(original_query)
-
+            return []
+        client = await get_httpx_client()
         try:
-            messages = [
-                {
-                    "role": "system",
-                    "content": (
-                        "You generate search engine queries.\n"
-                        "Return ONLY the queries, one per line.\n"
-                        "No numbering, no quotes, no explanations."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        f'Original query: "{original_query}"\n\n'
-                        "Generate 2 alternative search queries that:\n"
-                        "- Explore different angles\n"
-                        "- Use different wording\n"
-                        "- Are 3-8 words long\n"
-                        "- Are not the same as the original"
-                    ),
-                },
-            ]
-
-            payload = {
-                "model": self.config.query_model,
-                "messages": messages,
-                "temperature": 0.7,
-                "max_tokens": 1580,
-                "stream": False,
-            }
-
             headers = {"Content-Type": "application/json"}
             if self.config.llm_api_key:
                 headers["Authorization"] = f"Bearer {self.config.llm_api_key}"
-
-            response = await self._run_sync_request(
-                lambda: requests.post(
-                    f"{self.config.llm_base_url}/v1/chat/completions",
-                    headers=headers,
-                    json=payload,
-                    timeout=360,
-                )
+            r = await client.post(
+                f"{self.config.llm_base_url}/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": self.config.query_model,
+                    "messages": [
+                        {"role": "system", "content": "Output ONLY search queries, one per line. No numbering, no quotes, no explanations."},
+                        {"role": "user", "content": f'Generate 2 alternative search queries for: "{original_query}"'},
+                    ],
+                    "temperature": 0.7,
+                    "max_tokens": 200,
+                    "stream": False,
+                },
+                timeout=60,
             )
-
-            if response.status_code != 200:
-                logger.error("Query LLM error: %s", response.text)
-                return self._generate_simple_query_variations(original_query)
-
-            content = (
-                response.json()
-                .get("choices", [{}])[0]
-                .get("message", {})
-                .get("content", "")
-            )
-
-            lines = [l.strip() for l in content.split("\n") if l.strip()]
-            queries = []
-            for line in lines:
-                line = re.sub(r"^[\-\*\d\.\)]\s*", "", line)
-                if line.lower() != original_query.lower() and 2 <= len(line.split()) <= 15:
-                    queries.append(line)
-
-            return list(dict.fromkeys(queries))[:2]
-
-        except Exception as e:
-            logger.error("Query generation exception: %s", e)
-            return self._generate_simple_query_variations(original_query)
-
-    def _generate_simple_query_variations(self, original_query: str) -> list[str]:
-        """Generate simple query variations without LLM."""
-        variations = []
-        words = original_query.split()
-        if len(words) >= 2:
-            variations.append(" ".join(words[: len(words) // 2 + 1]))
-            variations.append(" ".join(words[len(words) // 2 :]))
-        return variations[:2]
-
-    async def _generate_adaptive_queries_from_results(
-        self,
-        original_query: str,
-        search_results: list[Tuple[str, str, str]],
-    ) -> list[str]:
-        """Generate follow-up queries based on initial search results."""
-        if not self.config.llm_base_url or not self.config.query_model:
-            return []
-
-        context_lines = []
-        for title, _, snippet in search_results[:8]:
-            line = f"- {title}: {snippet[:180]}"
-            context_lines.append(line)
-
-        context = "\n".join(context_lines)
-
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You improve web search coverage.\n"
-                    "Generate follow-up search queries ONLY.\n"
-                    "One query per line. No numbering. No explanations."
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    f'Original query: "{original_query}"\n\n'
-                    "Here are summaries of the initial search results:\n"
-                    f"{context}\n\n"
-                    "Generate 2 NEW search queries that:\n"
-                    "- Cover missing angles or deeper aspects\n"
-                    "- Use different terminology\n"
-                    "- Are not already answered by the above results\n"
-                    "- Are 3-8 words long"
-                ),
-            },
-        ]
-
-        payload = {
-            "model": self.config.query_model,
-            "messages": messages,
-            "temperature": 0.6,
-            "max_tokens": 1080,
-            "stream": False,
-        }
-
-        headers = {"Content-Type": "application/json"}
-        if self.config.llm_api_key:
-            headers["Authorization"] = f"Bearer {self.config.llm_api_key}"
-
-        try:
-            response = await self._run_sync_request(
-                lambda: requests.post(
-                    f"{self.config.llm_base_url}/v1/chat/completions",
-                    headers=headers,
-                    json=payload,
-                    timeout=160,
-                )
-            )
-
-            if response.status_code != 200:
-                logger.error("Adaptive query LLM error: %s", response.text)
+            if r.status_code != 200:
                 return []
-
-            content = (
-                response.json()
-                .get("choices", [{}])[0]
-                .get("message", {})
-                .get("content", "")
-            )
-
+            content = r.json().get("choices", [{}])[0].get("message", {}).get("content", "")
             queries = []
             for line in content.split("\n"):
                 line = re.sub(r"^[\-\*\d\.\)]\s*", "", line.strip())
                 if line and line.lower() != original_query.lower() and 2 <= len(line.split()) <= 15:
                     queries.append(line)
             return list(dict.fromkeys(queries))[:2]
-
         except Exception as e:
-            logger.error("Adaptive query generation exception: %s", e)
+            logger.error("Query expansion error: %s", e)
             return []
 
     # ------------------------------------------------------------------
-    # SearXNG fetch + content extraction
+    # Content extraction
     # ------------------------------------------------------------------
 
-    async def _fetch_searxng_results(self, query: str) -> list[Tuple[str, str, str]]:
-        """Fetch search results from SearXNG."""
-        params = {"q": query, "format": "json", "categories": "general"}
-        logger.debug("  GET %s params=%s", self.config.searxng_url, params)
-        response = await self._run_sync_request(
-            lambda: requests.get(self.config.searxng_url, params=params, timeout=40)
-        )
+    async def _extract_content(self, url: str, query: str = "") -> str:
+        async with EXTRACTION_SEMAPHORE:
+            try:
+                def _fetch():
+                    return Fetcher.get(url, timeout=30, max_redirects=10, retries=2)
 
-        if response.status_code == 200:
-            results = response.json().get("results", [])[: self.config.num_search_results]
-            return [(r["title"], r["url"], r.get("content", "")) for r in results]
+                response = await self._run_sync(_fetch)
+                if response.status != 200:
+                    return ""
 
-        raise Exception(f"SearXNG query failed: {response.status_code}")
+                page = Selector(response.text)
+                for tag in ["script", "style", "nav", "footer", "aside", "noscript",
+                            "iframe", "svg", "form", "button", "input", "select", "textarea"]:
+                    for el in page.find_all(tag):
+                        el.drop()
+                for el in page.find_all(attrs={"class": ["advertisement", "ad", "ads", "sidebar"]}):
+                    el.drop()
+                for el in page.find_all(attrs={"id": ["sidebar", "nav", "footer"]}):
+                    el.drop()
 
-    async def _extract_page_content(self, url: str, query: str = "") -> str:
-        """Extract main content from a webpage with query-focused filtering."""
-        try:
-            response = await self._run_sync_request(
-                lambda: Fetcher.get(
-                    url,
-                    timeout=30,
-                    max_redirects=10,
-                    retries=3,
-                )
-            )
+                paragraphs = [
+                    p.get_all_text(separator=" ", strip=True)
+                    for p in page.find_all("p")
+                    if len(p.get_all_text(separator=" ", strip=True).split()) > 10
+                ]
 
-            if response.status != 200:
+                if not paragraphs:
+                    text = page.get_all_text(separator=" ", strip=True)
+                    return re.sub(r"\s+", " ", text).strip()[: self.config.max_content_length]
+
+                if query:
+                    query_words = set(query.lower().split())
+                    paragraphs = sorted(
+                        paragraphs,
+                        key=lambda p: sum(p.lower().count(w) for w in query_words),
+                        reverse=True,
+                    )[: self.config.max_paragraphs_per_page]
+
+                return "\n\n".join(paragraphs[: self.config.max_paragraphs_per_page])[: self.config.max_content_length]
+            except Exception:
                 return ""
 
-            page = Selector(response.text)
-
-            # Remove unwanted elements
-            for tag_name in [
-                "script", "style", "nav", "footer", "aside",
-                "noscript", "iframe", "svg", "form", "button",
-                "input", "select", "textarea",
-            ]:
-                for element in page.find_all(tag_name):
-                    element.drop()
-
-            for element in page.find_all(attrs={"class": ["advertisement", "ad", "ads", "sidebar"]}):
-                element.drop()
-            for element in page.find_all(attrs={"id": ["sidebar", "nav", "footer"]}):
-                element.drop()
-
-            if self.config.extraction_mode == "snippets_only":
-                return ""
-
-            # Extract paragraphs
-            paragraphs = []
-            for p in page.find_all("p"):
-                text = p.get_all_text(separator=" ", strip=True)
-                if text and len(text.split()) > 10:
-                    paragraphs.append(text)
-
-            if not paragraphs:
-                text = page.get_all_text(separator=" ", strip=True)
-                text = re.sub(r"\s+", " ", text).strip()
-                return text[: self.config.max_content_length]
-
-            # Query-focused scoring
-            if query:
-                query_words = set(query.lower().split())
-                scored_paragraphs = []
-                for para in paragraphs:
-                    score = 0
-                    para_lower = para.lower()
-                    for word in query_words:
-                        if word in para_lower:
-                            score += para_lower.count(word)
-                    scored_paragraphs.append((score, para))
-
-                scored_paragraphs.sort(reverse=True)
-                top_paragraphs = scored_paragraphs[: self.config.max_paragraphs_per_page]
-                top_paragraphs.sort(key=lambda x: paragraphs.index(x[1]))
-                paragraphs = [p for _, p in top_paragraphs]
-
-            result = "\n\n".join(paragraphs[: self.config.max_paragraphs_per_page])
-            return result[: self.config.max_content_length]
-
-        except Exception:
-            return ""
-
     # ------------------------------------------------------------------
-    # Formatting
+    # Output formatting
     # ------------------------------------------------------------------
 
-    def _merge_consecutive_chunks(
-        self, chunks: list[str], source_indices: list[int]
-    ) -> tuple[list[str], list[int]]:
-        """
-        Merge consecutive chunks from the same source to reduce token count.
-        Merges if combined size is under 2x chunk_size (2400 words).
-        """
-        if not chunks:
-            return [], []
-
-        merged_chunks = []
-        merged_indices = []
-
-        current_chunk = chunks[0]
-        current_idx = source_indices[0]
-
-        for chunk, idx in zip(chunks[1:], source_indices[1:]):
-            if idx == current_idx:
-                combined = f"{current_chunk} {chunk}"
-                if len(combined.split()) <= self.config.chunk_size * 2:
-                    current_chunk = combined
-                else:
-                    merged_chunks.append(current_chunk)
-                    merged_indices.append(current_idx)
-                    current_chunk = chunk
-                    current_idx = idx
-            else:
-                merged_chunks.append(current_chunk)
-                merged_indices.append(current_idx)
-                current_chunk = chunk
-                current_idx = idx
-
-        merged_chunks.append(current_chunk)
-        merged_indices.append(current_idx)
-
-        return merged_chunks, merged_indices
-
-    def _format_results(
+    def _format_compact(
         self,
         chunks: list[str],
         source_indices: list[int],
         sources: list[dict],
-        query: str,
     ) -> str:
-        """Format search results with citations."""
-        output = "# 🔍 Search Results\n\n"
-        findings = ""
+        """
+        Compact numbered citation format. Deterministic source ordering means
+        same query always produces identical output bytes, which helps
+        KV-cache prefix reuse on follow-up questions.
+        """
+        if not chunks:
+            return "No relevant content found."
 
-        source_to_chunks = {}
+        source_to_chunks: dict[int, list[str]] = {}
         for chunk, src_idx in zip(chunks, source_indices):
             source_to_chunks.setdefault(src_idx, []).append(chunk)
 
-        findings += "## Key Findings (by Source)\n\n"
+        sorted_src_indices = sorted(source_to_chunks.keys())
+        cite_num = {src_idx: i + 1 for i, src_idx in enumerate(sorted_src_indices)}
 
-        citation_counter = 1
-        source_citation_map = {}
+        lines: list[str] = []
+        for src_idx in sorted_src_indices:
+            n = cite_num[src_idx]
+            for chunk in source_to_chunks[src_idx]:
+                lines.append(f"[{n}] {chunk.strip()}")
 
-        for src_idx, src_chunks in source_to_chunks.items():
-            source = sources[src_idx]
-            source_id = citation_counter
-            source_citation_map[src_idx] = source_id
-            citation_counter += 1
+        ref_lines = ["\nSOURCES:"]
+        for src_idx in sorted_src_indices:
+            src = sources[src_idx]
+            ref_lines.append(f"[{cite_num[src_idx]}] {src['title']} — {src['url']}")
 
-            output += f"[{source_id}] - [{source['title']}]({source['url']})\n\n"
+        return "\n\n".join(lines) + "\n" + "\n".join(ref_lines)
 
-            for i, chunk in enumerate(src_chunks, 1):
-                findings += f"**[{source_id}]** - [{source['title']}]({source['url']})\n\n"
-                findings += f"- {chunk}\n"
-
-            output += "\n"
-            findings += "\n"
-
-        return output + "\n\n" + findings
+    def _merge_consecutive(
+        self, chunks: list[str], source_indices: list[int]
+    ) -> tuple[list[str], list[int]]:
+        if not chunks:
+            return [], []
+        merged_chunks, merged_indices = [], []
+        cur_chunk, cur_idx = chunks[0], source_indices[0]
+        for chunk, idx in zip(chunks[1:], source_indices[1:]):
+            if idx == cur_idx and len((cur_chunk + " " + chunk).split()) <= self.config.chunk_size * 2:
+                cur_chunk = cur_chunk + " " + chunk
+            else:
+                merged_chunks.append(cur_chunk)
+                merged_indices.append(cur_idx)
+                cur_chunk, cur_idx = chunk, idx
+        merged_chunks.append(cur_chunk)
+        merged_indices.append(cur_idx)
+        return merged_chunks, merged_indices
 
     # ------------------------------------------------------------------
-    # Main search pipeline
+    # Main pipeline
     # ------------------------------------------------------------------
 
     async def search(
         self,
-        query: str,
-        max_results: int = 15,
-        top_k: int = 10,
+        query: Union[str, List[str]],
+        top_k: int = 8,
         enable_reranking: bool = True,
     ) -> dict:
-        """
-        Perform semantic web search with the full pipeline:
-          1. Multi-query generation (if enabled)
-          2. Fetch SearXNG results
-          3. Adaptive follow-up queries based on initial results
-          4. Extract and chunk content
-          5. Embed query + chunks -> filter by cosine similarity
-          6. Rerank filtered chunks (if enabled)
-          7. Return top-K with source citations
-        """
         try:
-            # Step 1: Generate multiple search queries
-            search_queries = [query]
-            if self.config.enable_multi_query:
-                logger.info("[Step 1] Generating additional queries for: '%s'", query)
+            original_queries = [query] if isinstance(query, str) else query
+            search_queries = list(original_queries)
+
+            # Optional: expand single query with LLM-generated alternatives
+            if isinstance(query, str):
                 try:
-                    additional_queries = await self._generate_search_queries(query)
-                    if additional_queries:
-                        search_queries.extend(additional_queries)
-                        logger.info("Generated %d additional queries", len(additional_queries))
+                    extra = await self._generate_queries(query)
+                    if extra:
+                        search_queries.extend(extra)
+                        logger.info("Query expansion: +%d queries", len(extra))
                 except Exception as e:
-                    logger.warning("Query generation failed: %s", e)
-            else:
-                logger.info("[Step 1] Multi-query disabled, using original query only")
+                    logger.warning("Query expansion failed: %s", e)
 
-            # Step 2: Fetch search results for all queries
-            all_results = []
-            seen_urls = set()
+            # Fetch from all sources concurrently for each query
+            all_results: list[Tuple[str, str, str]] = []
+            seen_urls: set[str] = set()
 
-            for sq in search_queries:
-                logger.info("[Step 2] Fetching SearXNG results for: '%s'", sq)
-                try:
-                    results = await self._fetch_searxng_results(sq)
-                    logger.info("[Step 2] Fetched %d results for '%s'", len(results), sq)
+            results_sets = await asyncio.gather(
+                *[self.fetch_all_sources(q) for q in search_queries],
+                return_exceptions=True,
+            )
+            for res in results_sets:
+                if isinstance(res, Exception):
+                    logger.warning("Fetch task raised: %s", res)
+                    continue
+                for title, url, snippet in res:
+                    if url not in seen_urls:
+                        seen_urls.add(url)
+                        all_results.append((title, url, snippet))
 
-                    # Step 2b: Adaptive follow-up queries based on initial results
-                    adaptive_queries = []
-                    if self.config.enable_multi_query and results:
-                        logger.info("[Step 2b] Generating adaptive queries from results")
-                        try:
-                            adaptive_queries = await self._generate_adaptive_queries_from_results(
-                                query, results
-                            )
-                            logger.info("Generated %d adaptive queries", len(adaptive_queries))
-                        except Exception as e:
-                            logger.warning("Adaptive query generation failed: %s", e)
-
-                    for aq in adaptive_queries:
-                        try:
-                            adaptive_results = await self._fetch_searxng_results(aq)
-                            logger.info("  Adaptive query '%s...': %d results", aq[:30], len(adaptive_results))
-                            for title, url, snippet in adaptive_results[:max_results]:
-                                if url not in seen_urls:
-                                    seen_urls.add(url)
-                                    all_results.append((title, url, snippet))
-                        except Exception as e:
-                            logger.warning("Adaptive search failed for '%s...': %s", aq[:30], e)
-
-                    # Add results from original query
-                    for title, url, snippet in results[:max_results]:
-                        if url not in seen_urls:
-                            seen_urls.add(url)
-                            all_results.append((title, url, snippet))
-
-                except Exception as e:
-                    logger.warning("Search failed for query '%s...': %s", sq[:30], e)
-
-            logger.info("[Step 2] Total unique results collected: %d", len(all_results))
+            logger.info("Total unique results: %d", len(all_results))
 
             if not all_results:
-                return {
-                    "sources": [],
-                    "content": "No search results found.",
-                    "source_indices": [],
-                }
+                msg = "No search results found from any source."
+                return {"sources": [], "content": msg, "compact_output": msg, "source_indices": []}
 
-            # Step 3: Extract and chunk content with source tracking
-            chunk_to_source_map = []
-            sources = []
-            source_url_to_index = {}
+            # Extract full page content concurrently
+            pages = all_results[: self.config.max_pages_to_extract]
+            contents = await asyncio.gather(
+                *[self._extract_content(url, original_queries[0]) for _, url, _ in pages],
+                return_exceptions=True,
+            )
 
-            logger.info("[Step 3] Extracting and chunking content from %d pages", len(all_results))
-            extraction_tasks = [
-                self._extract_page_content(url, query) for _, url, _ in all_results
-            ]
-            contents = await asyncio.gather(*extraction_tasks, return_exceptions=True)
+            sources: list[dict] = []
+            source_url_to_index: dict[str, int] = {}
+            chunk_to_source_map: list[Tuple[str, int]] = []
 
-            for (title, url, snippet), content in zip(all_results, contents):
-                if isinstance(content, Exception):
-                    content = snippet
-                elif not content:
-                    content = snippet
-
+            for (title, url, snippet), content in zip(pages, contents):
+                if isinstance(content, Exception) or not content:
+                    content = snippet  # fall back to snippet on extraction failure
                 if url not in source_url_to_index:
-                    source_idx = len(sources)
-                    source_url_to_index[url] = source_idx
-                    sources.append(
-                        {
-                            "id": source_idx + 1,
-                            "title": title,
-                            "url": url,
-                            "snippet": snippet,
-                            "chunk_count": 0,
-                        }
-                    )
+                    src_idx = len(sources)
+                    source_url_to_index[url] = src_idx
+                    sources.append({"id": src_idx + 1, "title": title, "url": url, "snippet": snippet})
                 else:
-                    source_idx = source_url_to_index[url]
-
-                chunks = self._chunk_text(content)
-                for chunk in chunks:
-                    chunk_to_source_map.append((chunk.strip(), source_idx))
-                    sources[source_idx]["chunk_count"] += 1
+                    src_idx = source_url_to_index[url]
+                for chunk in self._chunk_text(content):
+                    chunk_to_source_map.append((chunk.strip(), src_idx))
 
             if not chunk_to_source_map:
-                return {
-                    "sources": [],
-                    "content": "No content could be extracted from search results.",
-                    "source_indices": [],
-                }
+                msg = "No content could be extracted."
+                return {"sources": [], "content": msg, "compact_output": msg, "source_indices": []}
 
-            all_chunks = [chunk for chunk, _ in chunk_to_source_map]
-            logger.info("[Step 3] Extracted %d chunks from %d sources", len(all_chunks), len(sources))
+            all_chunks = [c for c, _ in chunk_to_source_map]
+            logger.info("Chunks: %d from %d sources", len(all_chunks), len(sources))
 
-            # Step 4: Semantic filtering via embeddings
-            # Check if embeddings are configured
+            # Semantic filtering via embeddings
             if self.config.embeddings_api:
-                logger.info("[Step 4] Embedding query: '%s'", query)
-                query_emb = await self._get_embedding_async(query)
-                logger.info("Query embedding obtained")
+                main_query = original_queries[0]
+                query_emb = await self._get_embedding(main_query)
 
-                # Process embeddings in batches
-                batch_size = 10
-                logger.info("[Step 4] Embedding %d chunks in batches of %d", len(all_chunks), batch_size)
-                chunk_embs = []
-                for i in range(0, len(all_chunks), batch_size):
-                    batch = all_chunks[i : i + batch_size]
+                chunk_embs: list[np.ndarray] = []
+                for i in range(0, len(all_chunks), 10):
                     batch_embs = await asyncio.gather(
-                        *[self._get_embedding_async(c) for c in batch]
+                        *[self._get_embedding(c) for c in all_chunks[i: i + 10]]
                     )
                     chunk_embs.extend(batch_embs)
-                    logger.info("  Embedded batch %d-%d/%d", i, min(i + batch_size, len(all_chunks)), len(all_chunks))
 
-                # Calculate similarities and filter
-                logger.info("[Step 4] Calculating cosine similarities and filtering...")
-                similarities = [
-                    self._cosine_similarity(query_emb, emb) for emb in chunk_embs
-                ]
-
-                indexed_sims = sorted(
-                    enumerate(similarities), key=lambda x: x[1], reverse=True
-                )
-                top_sims = [(i, similarities[i]) for i, _ in indexed_sims[:5]]
-                logger.info("  Top 5 similarities: %s", top_sims)
-
-                candidates_idx = [
-                    i for i, sim in indexed_sims if sim >= self.config.similarity_threshold
-                ][: top_k * 3]
-
+                sims = [self._cosine_similarity(query_emb, e) for e in chunk_embs]
+                indexed = sorted(enumerate(sims), key=lambda x: x[1], reverse=True)
+                candidates_idx = [i for i, sim in indexed if sim >= self.config.similarity_threshold][: top_k * 4]
                 candidates = [all_chunks[i] for i in candidates_idx]
-                candidates_source_idx = [chunk_to_source_map[i][1] for i in candidates_idx]
-
-                logger.info("[Step 4] Filtered to %d candidates (threshold=%.2f)", len(candidates_idx), self.config.similarity_threshold)
-
-                if not candidates:
-                    logger.warning("No candidates passed similarity threshold")
+                candidates_src = [chunk_to_source_map[i][1] for i in candidates_idx]
+                logger.info("Semantic filter: %d → %d candidates", len(all_chunks), len(candidates))
 
                 if not candidates:
-                    return {
-                        "sources": [],
-                        "content": "No relevant content found matching your query.",
-                        "source_indices": [],
-                    }
+                    msg = "No content passed the relevance threshold."
+                    return {"sources": [], "content": msg, "compact_output": msg, "source_indices": []}
             else:
-                # Fallback: no embedding, use all chunks (capped)
-                logger.info("[Step 4] Embeddings not configured, skipping semantic filtering")
+                # No embeddings configured — use top chunks by position
                 candidates = all_chunks[: top_k * 3]
-                candidates_source_idx = [
-                    chunk_to_source_map[i][1] for i in range(len(candidates))
-                ]
+                candidates_src = [chunk_to_source_map[i][1] for i in range(len(candidates))]
 
-            # Step 5: Rerank
+            # Rerank
             if enable_reranking and self.config.rerank_api:
-                logger.info("[Step 5] Reranking %d candidates via LLM reranker", len(candidates))
-                reranked_indices = await self._rerank_async_with_indices(
-                    query, candidates
-                )
-                logger.info("[Step 5] Reranking complete")
+                reranked_idx = await self._rerank(original_queries[0], candidates)
             else:
-                reason = "disabled by caller" if not enable_reranking else "rerank_api not configured"
-                logger.info("[Step 5] Reranking skipped (%s)", reason)
-                reranked_indices = list(range(len(candidates)))
+                reranked_idx = list(range(len(candidates)))
 
-            final_chunks = []
-            final_source_indices = []
-            for idx in reranked_indices[:top_k]:
-                final_chunks.append(candidates[idx])
-                final_source_indices.append(candidates_source_idx[idx])
+            final_chunks = [candidates[i] for i in reranked_idx[:top_k]]
+            final_src_indices = [candidates_src[i] for i in reranked_idx[:top_k]]
 
-            # Step 6: Merge consecutive chunks and format
-            merged_chunks, merged_indices = self._merge_consecutive_chunks(
-                final_chunks, final_source_indices
-            )
-            output = self._format_results(merged_chunks, merged_indices, sources, query)
+            merged_chunks, merged_indices = self._merge_consecutive(final_chunks, final_src_indices)
+            output = self._format_compact(merged_chunks, merged_indices, sources)
 
             return {
                 "sources": sources,
                 "content": output,
+                "compact_output": output,
                 "source_indices": merged_indices,
             }
 
         except Exception as e:
-            import traceback
-
-            error_details = traceback.format_exc()
-            logger.error("Error during search: %s\n%s", e, error_details)
-            return {
-                "sources": [],
-                "content": f"Error during search: {str(e)}",
-                "source_indices": [],
-                "error": str(e),
-            }
+            logger.exception("Search pipeline error")
+            msg = f"Search error: {e}"
+            return {"sources": [], "content": msg, "compact_output": msg, "source_indices": [], "error": str(e)}
 
 
 # ============================================================================
-# Helper Functions (for simple search)
-# ============================================================================
-
-
-async def _fetch_searxng_results_simple(query: str, num_results: int) -> list[dict]:
-    """Fetch basic search results from SearXNG."""
-    params = {"q": query, "format": "json"}
-
-    def sync_request():
-        return requests.get(_config.searxng_url, params=params, timeout=40)
-
-    loop = asyncio.get_event_loop()
-    response = await loop.run_in_executor(None, sync_request)
-
-    if response.status_code == 200:
-        results = response.json().get("results", [])[:num_results]
-        return [
-            {
-                "title": r.get("title", ""),
-                "url": r.get("url", ""),
-                "snippet": r.get("content", ""),
-                "engine": r.get("engine", ""),
-            }
-            for r in results
-        ]
-
-    raise Exception(f"SearXNG query failed: {response.status_code}")
-
-
-# ============================================================================
-# Server Entry Point
+# Entry point
 # ============================================================================
 
 if __name__ == "__main__":
