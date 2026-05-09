@@ -28,7 +28,7 @@ Environment variables:
   MAX_PAGES_TO_EXTRACT  max pages to fetch full content from (default: 20)
 
 Install:
-  pip install duckduckgo-search httpx scrapling numpy browserforge mcp
+  pip install duckduckgo-search httpx scrapling trafilatura numpy browserforge mcp
 
 Run:
   python server.py
@@ -48,6 +48,7 @@ from ddgs import DDGS
 from scrapling.parser import Selector
 from scrapling import Fetcher
 from browserforge.headers import HeaderGenerator
+import trafilatura
 
 from mcp.server.fastmcp import FastMCP
 
@@ -78,14 +79,16 @@ class SearchConfig:
     max_pages_to_extract: int = int(os.environ.get("MAX_PAGES_TO_EXTRACT", "20"))
 
     # Content extraction
-    max_content_length: int = 3000
-    max_paragraphs_per_page: int = 5
+    max_content_length: int = 10000
+    max_paragraphs_per_page: int = 10
 
     # Chunking
     chunk_size: int = 1200  # words per chunk
 
-    # Semantic filtering
+    # Semantic filtering & reranking (enabled by default for quality)
     similarity_threshold: float = 0.4
+    enable_embeddings: bool = True
+    enable_reranking: bool = True
 
     # Embedding
     embeddings_api: Optional[str] = field(
@@ -177,78 +180,40 @@ mcp = FastMCP(
 @mcp.tool()
 async def search_and_synthesize(
     query: str,
-    top_k: int = 8,
-    enable_reranking: bool = True,
+    top_k: int = 15,
+    enable_embeddings: bool | None = None,
+    enable_reranking: bool | None = None,
 ) -> str:
     """
-    PRIMARY TOOL — full search pipeline in a single tool call.
+    PRIMARY TOOL — search, extract, and return page content with numbered citations.
 
     Queries DuckDuckGo, Brave, and Tavily concurrently (whichever are
-    configured), deduplicates results, extracts full page content, filters
-    by semantic similarity, and reranks. Returns compact numbered citations
-    ready to use directly in your answer.
+    configured), deduplicates results, extracts full page content, and returns
+    compact numbered citations ready to use directly in your answer.
 
     Args:
         query: Natural language search query
-        top_k: Number of top chunks to return (default 8, max 15)
-        enable_reranking: Use LLM reranker for final ordering (default True)
+        top_k: Number of top chunks to return (default 15, max 15)
+        enable_embeddings: Override config — set True to use semantic embedding filter
+        enable_reranking: Override config — set True to use LLM reranker
 
     Returns:
         Numbered chunks [1]..[N] followed by a SOURCES list.
     """
     top_k = min(top_k, 15)
-    logger.info("search_and_synthesize: '%s' top_k=%d rerank=%s", query, top_k, enable_reranking)
+    emb = enable_embeddings if enable_embeddings is not None else _config.enable_embeddings
+    rerank = enable_reranking if enable_reranking is not None else _config.enable_reranking
+    logger.info("search_and_synthesize: '%s' top_k=%d emb=%s rerank=%s", query, top_k, emb, rerank)
     try:
         tool = SearchTool(_make_config())
-        result = await tool.search(query, top_k=top_k, enable_reranking=enable_reranking)
+        result = await tool.search(query, top_k=top_k, enable_embeddings=emb, enable_reranking=rerank)
         return result.get("compact_output", "No results found.")
     except Exception as e:
         logger.exception("search_and_synthesize failed")
         return f"Search error: {e}"
 
 
-@mcp.tool()
-async def search_web(
-    query: Union[str, List[str]],
-    max_results: int = 10,
-    top_k: int = 10,
-    enable_reranking: bool = True,
-) -> dict[str, Any]:
-    """
-    Full semantic search pipeline with structured output.
 
-    Prefer search_and_synthesize for single queries.
-    Use this when passing a list of queries to run concurrently,
-    or when you need the raw sources list as structured data.
-
-    Args:
-        query: Single query string, or a list of queries run concurrently
-        max_results: Results to request per source per query (default 10)
-        top_k: Final top chunks to return (default 10)
-        enable_reranking: Use LLM reranker (default True)
-
-    Returns:
-        {success, sources, content, source_indices}
-    """
-    logger.info("search_web: '%s' top_k=%d", query, top_k)
-    try:
-        tool = SearchTool(_make_config(num_results=max_results))
-        result = await tool.search(query, top_k=top_k, enable_reranking=enable_reranking)
-        return {
-            "success": True,
-            "sources": [
-                {"id": s["id"], "title": s["title"], "url": s["url"], "snippet": s["snippet"]}
-                for s in result.get("sources", [])
-            ],
-            "content": result.get("content", ""),
-            "source_indices": result.get("source_indices", []),
-        }
-    except Exception as e:
-        logger.exception("search_web failed")
-        return {
-            "success": False, "error": str(e),
-            "sources": [], "content": f"Search failed: {e}", "source_indices": [],
-        }
 
 
 @mcp.tool()
@@ -289,25 +254,7 @@ async def search_web_simple(query: Union[str, List[str]], num_results: int = 10)
         return {"success": False, "error": str(e), "results": [], "query": query}
 
 
-@mcp.tool()
-async def get_search_configuration() -> dict[str, Any]:
-    """Return current configuration and which sources are active."""
-    return {
-        "sources": {
-            "duckduckgo": "always active (no key needed)",
-            "brave": "active" if _config.brave_api_key else "inactive — set BRAVE_API_KEY",
-            "tavily": "active" if _config.tavily_api_key else "inactive — set TAVILY_API_KEY",
-        },
-        "num_results_per_source": _config.num_results_per_source,
-        "max_pages_to_extract": _config.max_pages_to_extract,
-        "chunk_size": _config.chunk_size,
-        "similarity_threshold": _config.similarity_threshold,
-        "embeddings_api": _config.embeddings_api,
-        "rerank_api": _config.rerank_api,
-        "embeddings_configured": bool(_config.embeddings_api),
-        "rerank_configured": bool(_config.rerank_api),
-        "query_expansion_configured": bool(_config.llm_base_url and _config.query_model),
-    }
+
 
 
 # ============================================================================
@@ -320,11 +267,8 @@ def _make_config(num_results: int = 10) -> SearchConfig:
         tavily_api_key=_config.tavily_api_key,
         num_results_per_source=num_results,
         max_pages_to_extract=_config.max_pages_to_extract,
-        embeddings_api=_config.embeddings_api,
-        rerank_api=_config.rerank_api,
-        llm_base_url=_config.llm_base_url,
-        llm_api_key=_config.llm_api_key,
-        query_model=_config.query_model,
+        enable_embeddings=_config.enable_embeddings,
+        enable_reranking=_config.enable_reranking,
     )
 
 
@@ -595,42 +539,58 @@ class SearchTool:
     async def _extract_content(self, url: str, query: str = "") -> str:
         async with EXTRACTION_SEMAPHORE:
             try:
-                def _fetch():
-                    return Fetcher.get(url, timeout=30, max_redirects=10, retries=2)
+                # Fetch with fallback chain:
+                # 1. scrapling Fetcher (curl_cffi with stealth headers, bypasses basic bot detection)
+                # 2. httpx with random browser headers (fallback if scrapling is blocked)
+                html_content = None
+                fetch_errors = []
 
-                response = await self._run_sync(_fetch)
-                if response.status != 200:
+                # Attempt 1: scrapling Fetcher
+                try:
+                    def _fetch_scrapling():
+                        return Fetcher.get(url, timeout=30, max_redirects=10, retries=2)
+
+                    response = await self._run_sync(_fetch_scrapling)
+                    if response.status == 200:
+                        # scrapling .text is a TextHandler (empty); use .body for raw HTML
+                        html_content = response.body.decode('utf-8', errors='replace')
+                except Exception as e:
+                    fetch_errors.append(f"scrapling: {e}")
+
+                # Attempt 2: httpx fallback (if scrapling failed or returned non-200)
+                if html_content is None:
+                    try:
+                        client = await get_httpx_client()
+                        r = await client.get(url, headers=_random_headers(), timeout=30, follow_redirects=True)
+                        if r.status_code == 200:
+                            html_content = r.text
+                    except Exception as e:
+                        fetch_errors.append(f"httpx: {e}")
+
+                if not html_content:
+                    logger.debug("All fetch attempts failed for %s: %s", url, "; ".join(fetch_errors))
                     return ""
 
-                page = Selector(response.text)
-                for tag in ["script", "style", "nav", "footer", "aside", "noscript",
-                            "iframe", "svg", "form", "button", "input", "select", "textarea"]:
-                    for el in page.find_all(tag):
-                        el.drop()
-                for el in page.find_all(attrs={"class": ["advertisement", "ad", "ads", "sidebar"]}):
-                    el.drop()
-                for el in page.find_all(attrs={"id": ["sidebar", "nav", "footer"]}):
-                    el.drop()
+                # Use trafilatura for robust main-content extraction.
+                # Handles: tables, code blocks, headings, lists, blockquotes,
+                # metadata, and sophisticated boilerplate removal via a multi-stage
+                # fallback chain (scoring → Readability → jusText).
+                extracted = trafilatura.extract(
+                    html_content,
+                    url=url,
+                    include_tables=True,          # Preserve tabular data
+                    include_comments=False,       # Skip comments
+                    favor_precision=False,        # Extract as much content as possible
+                    include_links=True,           # Keep URLs in text
+                    output_format="txt",          # Plain text for chunking
+                )
 
-                paragraphs = [
-                    p.get_all_text(separator=" ", strip=True)
-                    for p in page.find_all("p")
-                    if len(p.get_all_text(separator=" ", strip=True).split()) > 10
-                ]
+                if not extracted or len(extracted.strip()) < 50:
+                    return ""  # Too little content — fall back to snippet in caller
 
-                if not paragraphs:
-                    text = page.get_all_text(separator=" ", strip=True)
-                    return re.sub(r"\s+", " ", text).strip()[: self.config.max_content_length]
-
-                if query:
-                    query_words = set(query.lower().split())
-                    paragraphs = sorted(
-                        paragraphs,
-                        key=lambda p: sum(p.lower().count(w) for w in query_words),
-                        reverse=True,
-                    )[: self.config.max_paragraphs_per_page]
-
-                return "\n\n".join(paragraphs[: self.config.max_paragraphs_per_page])[: self.config.max_content_length]
+                # Return full extracted content, capped at max_content_length.
+                # Relevance filtering is handled by embeddings/reranking at the chunk level.
+                return extracted[: self.config.max_content_length]
             except Exception:
                 return ""
 
@@ -698,7 +658,8 @@ class SearchTool:
         self,
         query: Union[str, List[str]],
         top_k: int = 8,
-        enable_reranking: bool = True,
+        enable_embeddings: bool = False,
+        enable_reranking: bool = False,
     ) -> dict:
         try:
             original_queries = [query] if isinstance(query, str) else query
@@ -767,8 +728,8 @@ class SearchTool:
             all_chunks = [c for c, _ in chunk_to_source_map]
             logger.info("Chunks: %d from %d sources", len(all_chunks), len(sources))
 
-            # Semantic filtering via embeddings
-            if self.config.embeddings_api:
+            # Semantic filtering via embeddings (disabled by default)
+            if enable_embeddings and self.config.embeddings_api:
                 main_query = original_queries[0]
                 query_emb = await self._get_embedding(main_query)
 
@@ -790,15 +751,17 @@ class SearchTool:
                     msg = "No content passed the relevance threshold."
                     return {"sources": [], "content": msg, "compact_output": msg, "source_indices": []}
             else:
-                # No embeddings configured — use top chunks by position
+                # No embeddings — use top chunks by position
                 candidates = all_chunks[: top_k * 3]
                 candidates_src = [chunk_to_source_map[i][1] for i in range(len(candidates))]
+                logger.info("No embedding filter — using top %d chunks", len(candidates))
 
-            # Rerank
+            # Rerank (disabled by default)
             if enable_reranking and self.config.rerank_api:
                 reranked_idx = await self._rerank(original_queries[0], candidates)
             else:
                 reranked_idx = list(range(len(candidates)))
+                logger.info("No reranker — using position-based ordering")
 
             final_chunks = [candidates[i] for i in reranked_idx[:top_k]]
             final_src_indices = [candidates_src[i] for i in reranked_idx[:top_k]]
