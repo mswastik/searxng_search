@@ -14,3 +14,9 @@ trafilatura>=1.6.0
 
 # Numerical operations
 numpy>=1.24.0
+
+ddgs
+curl_cffi
+playwright
+browserforge
+fastmcp

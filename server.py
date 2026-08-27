@@ -34,6 +34,8 @@ Run:
   python server.py
 """
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import os
@@ -43,7 +45,6 @@ from typing import Any, List, Optional, Tuple, Union
 from dataclasses import dataclass, field
 
 import httpx
-import numpy as np
 from ddgs import DDGS
 from scrapling.parser import Selector
 from scrapling import Fetcher
@@ -51,6 +52,12 @@ from browserforge.headers import HeaderGenerator
 import trafilatura
 
 from mcp.server.fastmcp import FastMCP
+
+# numpy is optional — only needed for embedding/reranking (disabled by default)
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 
 logger = logging.getLogger("search-mcp")
 logger.setLevel(logging.INFO)
@@ -87,12 +94,12 @@ class SearchConfig:
 
     # Semantic filtering & reranking (enabled by default for quality)
     similarity_threshold: float = 0.4
-    enable_embeddings: bool = True
-    enable_reranking: bool = True
+    enable_embeddings: bool = False
+    enable_reranking: bool = False
 
     # Embedding
     embeddings_api: Optional[str] = field(
-        default_factory=lambda: os.environ.get("EMBEDDINGS_API_URL", "http://localhost:8080/v1/embeddings")
+        default_factory=lambda: os.environ.get("EMBEDDINGS_API_URL", "http://localhost:8081/v1/embeddings")
     )
     embedding_model: str = field(
         default_factory=lambda: os.environ.get("EMBEDDING_MODEL", "qwen3-embedding")
@@ -102,7 +109,7 @@ class SearchConfig:
 
     # Reranking
     rerank_api: Optional[str] = field(
-        default_factory=lambda: os.environ.get("RERANK_API_URL", "http://localhost:8080/v1/rerank")
+        default_factory=lambda: os.environ.get("RERANK_API_URL", "http://localhost:8081/v1/rerank")
     )
     rerank_model: str = field(
         default_factory=lambda: os.environ.get("RERANK_MODEL", "qwen3-reranker")
@@ -168,7 +175,7 @@ def _random_headers() -> dict:
 # ============================================================================
 
 mcp = FastMCP(
-    "multi-search",
+    "web-search",
     dependencies=["duckduckgo-search", "httpx", "scrapling", "numpy", "browserforge"],
 )
 
@@ -254,7 +261,108 @@ async def search_web_simple(query: Union[str, List[str]], num_results: int = 10)
         return {"success": False, "error": str(e), "results": [], "query": query}
 
 
+@mcp.tool()
+async def fetch_url(
+    url: str,
+    output_format: str = "text",
+    max_length: int = 50000,
+) -> dict[str, Any]:
+    """
+    Fetch and clean a single URL — removes navbars, ads, sidebars, footers, etc.
 
+    Uses the same extraction pipeline as search: scrapling (stealth) → httpx fallback
+    → trafilatura for main-content extraction. Returns clean article/page text.
+
+    Args:
+        url: The URL to fetch
+        output_format: "text" for plain text, "markdown" for markdown output
+        max_length: Maximum content length in characters (default 50000)
+
+    Returns:
+        dict with keys: success, url, title, content, content_length
+    """
+    logger.info("fetch_url: %s format=%s max_length=%d", url, output_format, max_length)
+    try:
+        # Validate URL
+        if not url.startswith(("http://", "https://")):
+            return {"success": False, "error": "URL must start with http:// or https://", "url": url}
+
+        # Fetch HTML with same fallback chain as search
+        html_content = None
+        fetch_errors = []
+
+        # Attempt 1: scrapling Fetcher (stealth headers, bypasses basic bot detection)
+        try:
+            def _fetch_scrapling():
+                return Fetcher.get(url, timeout=30, max_redirects=10, retries=2)
+
+            response = await SearchTool(_make_config())._run_sync(_fetch_scrapling)
+            if response.status == 200:
+                html_content = response.body.decode('utf-8', errors='replace')
+        except Exception as e:
+            fetch_errors.append(f"scrapling: {e}")
+
+        # Attempt 2: httpx fallback
+        if html_content is None:
+            try:
+                client = await get_httpx_client()
+                r = await client.get(url, headers=_random_headers(), timeout=30, follow_redirects=True)
+                if r.status_code == 200:
+                    html_content = r.text
+            except Exception as e:
+                fetch_errors.append(f"httpx: {e}")
+
+        if not html_content:
+            return {"success": False, "error": f"Failed to fetch URL: {'; '.join(fetch_errors)}", "url": url}
+
+        # Extract main content with trafilatura
+        md = output_format == "markdown"
+        extracted = trafilatura.extract(
+            html_content,
+            url=url,
+            include_tables=True,
+            include_comments=False,
+            favor_precision=False,
+            include_links=True,
+            output_format="html" if md else "txt",
+        )
+
+        if not extracted:
+            return {"success": False, "error": "Could not extract content from page", "url": url}
+
+        # Extract title from metadata or HTML
+        title = ""
+        try:
+            metadata = trafilatura.extract(
+                html_content, url=url, output_format="json", include_tables=False,
+                include_comments=False, include_links=False,
+            )
+            if metadata:
+                import json
+                meta = json.loads(metadata) if isinstance(metadata, str) else metadata
+                title = meta.get("title", "")
+        except Exception:
+            pass
+
+        if not title:
+            # Fallback: extract <title> tag from HTML
+            import re as _re
+            title_match = _re.search(r"<title[^>]*>(.*?)</title>", html_content, _re.IGNORECASE | _re.DOTALL)
+            if title_match:
+                title = title_match.group(1).strip()
+
+        content = extracted[:max_length]
+
+        return {
+            "success": True,
+            "url": url,
+            "title": title,
+            "content": content,
+            "content_length": len(content),
+        }
+    except Exception as e:
+        logger.exception("fetch_url failed for %s", url)
+        return {"success": False, "error": str(e), "url": url}
 
 
 # ============================================================================
@@ -424,6 +532,8 @@ class SearchTool:
 
     @staticmethod
     def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+        if np is None:  # type: ignore[truthy-function]
+            raise ImportError("numpy is required for embedding/reranking. Install: pip install numpy")
         na, nb = np.linalg.norm(a), np.linalg.norm(b)
         if na == 0 or nb == 0:
             return 0.0
@@ -434,6 +544,8 @@ class SearchTool:
     # ------------------------------------------------------------------
 
     async def _get_embedding(self, text: str) -> np.ndarray:
+        if np is None:  # type: ignore[truthy-function]
+            raise ImportError("numpy is required for embedding/reranking. Install: pip install numpy")
         if not self.config.embeddings_api:
             return np.zeros(768, dtype=np.float32)
         client = await get_httpx_client()
@@ -479,6 +591,8 @@ class SearchTool:
                         if "results" in result:
                             return [x["index"] for x in sorted(result["results"], key=lambda x: x.get("relevance_score", 0), reverse=True)]
                         if "scores" in result:
+                            if np is None:  # type: ignore[truthy-function]
+                                raise ImportError("numpy is required for embedding/reranking. Install: pip install numpy")
                             return list(np.argsort(result["scores"])[::-1])
                         if "data" in result:
                             return [x["index"] for x in sorted(result["data"], key=lambda x: x.get("score", 0), reverse=True)]
@@ -787,4 +901,50 @@ class SearchTool:
 # ============================================================================
 
 if __name__ == "__main__":
-    mcp.run()
+    # TRANSPORT=sse → standalone HTTP server for direct Open WebUI connections
+    if os.environ.get("TRANSPORT") == "sse":
+        import uvicorn
+        from contextlib import asynccontextmanager
+        from starlette.applications import Starlette
+        from starlette.routing import Mount, Route
+        from starlette.responses import Response
+        from mcp.server.sse import SseServerTransport
+        from mcp.server.fastmcp.server import StreamableHTTPASGIApp
+
+        # SSE transport (standard MCP)
+        sse_transport = SseServerTransport("/messages/")
+
+        async def handle_sse(request):
+            async with sse_transport.connect_sse(
+                request.scope, request.receive, request._send
+            ) as streams:
+                await mcp._mcp_server.run(
+                    streams[0], streams[1], mcp._mcp_server.create_initialization_options()
+                )
+            return Response()
+
+        # Initialize streamable HTTP session manager (needed for Open WebUI)
+        mcp.streamable_http_app()  # creates mcp._session_manager
+        streamable_handler = StreamableHTTPASGIApp(mcp._session_manager)
+
+        @asynccontextmanager
+        async def lifespan(app):
+            async with mcp._session_manager.run():
+                yield
+
+        routes = [
+            # SSE — GET /sse establishes SSE stream
+            Route("/sse", endpoint=handle_sse, methods=["GET"]),
+            # Streamable HTTP — POST /sse (Open WebUI sends POST here)
+            Route("/sse", endpoint=streamable_handler, methods=["POST"]),
+            # Standard MCP message endpoint
+            Mount("/messages/", app=sse_transport.handle_post_message),
+            # Compat: Open WebUI also sends POST to /
+            Mount("/", app=sse_transport.handle_post_message),
+        ]
+
+        app = Starlette(routes=routes, lifespan=lifespan)
+        uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
+    else:
+        # Default: stdio transport — works with mcpo, Claude Desktop, etc.
+        mcp.run()
