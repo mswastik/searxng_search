@@ -123,51 +123,28 @@ mcp-server-searxng
 
 ### Environment Variables
 
+Keys can be real environment variables or lines in a `.env` file next to
+`server.py` (see `.env.example`). Real environment variables take precedence.
+
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `SEARXNG_URL` | Your SearXNG instance URL | `http://localhost:8888/search` |
+| `EXA_API_KEY` | Exa Search API key ([exa.ai](https://exa.ai/)) | unset — source skipped |
+| `BRAVE_API_KEY` | Brave Search API key ([brave.com/search/api](https://brave.com/search/api/)) | unset — source skipped |
+| `TAVILY_API_KEY` | Tavily API key ([app.tavily.com](https://app.tavily.com/)) | unset — source skipped |
+| `DDG_TIMEOUT` | Per-engine timeout for the `ddgs` library, seconds | `8` |
+| `DDG_MAX_ATTEMPTS` | DuckDuckGo attempts before the HTML-endpoint fallback | `3` |
+| `DDG_BACKENDS` | Comma list of keyless engines; first is primary | `duckduckgo,startpage,mojeek,yahoo` |
+| `SEARCH_MCP_LOG_FILE` | JSONL search log path | `~/.local/state/search-mcp/searches.jsonl` |
 
-### Setting up SearXNG
+DuckDuckGo needs no key and always runs. Add keys for independent indexes and
+better coverage; a source with a missing or rejected key never breaks the others.
 
-You need a running SearXNG instance. Here are the options:
+### Diagnostics
 
-#### Using Docker (Recommended)
-
-```bash
-docker run -d --name searxng -p 8888:8080 \
-  -e BASE_URL="http://localhost:8888" \
-  searxng/searxng:latest
-```
-
-#### Using Docker Compose
-
-Create `docker-compose.yml`:
-```yaml
-version: '3'
-services:
-  searxng:
-    image: searxng/searxng:latest
-    ports:
-      - "8888:8080"
-    environment:
-      - BASE_URL=http://localhost:8888
-    volumes:
-      - ./searxng:/etc/searxng:rw
-```
-
-Then run:
-```bash
-docker-compose up -d
-```
-
-#### Self-hosted Installation
-
-```bash
-git clone https://github.com/searxng/searxng.git
-cd searxng
-pip install -e .
-searxng run
-```
+Each search appends one JSON line to the log above with per-source result counts,
+errors, and latency. When no source returns anything, `search_and_synthesize`
+returns those same diagnostics (plus hints) instead of a bare "no results" line,
+and `search_web_simple` adds `message` / `diagnostics` to its response.
 
 ## Usage
 

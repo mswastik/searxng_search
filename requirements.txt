@@ -5,6 +5,7 @@ mcp>=1.0.0
 
 # HTTP requests
 requests>=2.31.0
+httpx>=0.24.0
 
 # HTML parsing and web scraping
 scrapling>=0.1.0
@@ -15,8 +16,16 @@ trafilatura>=1.6.0
 # Numerical operations
 numpy>=1.24.0
 
+# Search sources
 ddgs
+
+# Browser headers / stealth
+browserforge
+
+# PDF extraction (for fetch_url / _extract_content)
+pypdf>=4.0.0
+
+# Optional / transitive (keep for compatibility)
 curl_cffi
 playwright
-browserforge
 fastmcp
