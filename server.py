@@ -461,7 +461,7 @@ mcp = FastMCP(
 @mcp.tool()
 async def search_and_synthesize(
     query: str,
-    top_k: int = 15,
+    top_k: int = 8,
     enable_embeddings: bool | None = None,
     enable_reranking: bool | None = None,
 ) -> str:
@@ -478,7 +478,7 @@ async def search_and_synthesize(
 
     Args:
         query: Natural language search query
-        top_k: Number of top chunks to return (default 15, max 15)
+        top_k: Number of top chunks to return (default 8, max 15)
         enable_embeddings: Override config — set True to use semantic embedding filter
         enable_reranking: Override config — set True to use LLM reranker
 
